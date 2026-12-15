@@ -97,7 +97,10 @@ export function createVercelSandbox(
   settings: VercelSandboxProviderSettings = {},
 ): VercelSandboxProvider {
   const sandboxCache = new Map<string, Sandbox>();
-  const policyManagers = new Map<string, VercelNetworkPolicyManager>();
+  const policyManagers = new Map<
+    string,
+    { sandbox: Sandbox; manager: VercelNetworkPolicyManager }
+  >();
 
   const getLookupParams = (callOptions?: VercelSandboxProviderOptions) =>
     getSandboxLookupParams({
@@ -140,11 +143,12 @@ export function createVercelSandbox(
   };
 
   const getPolicyManager = (id: string, sandbox: Sandbox) => {
-    let manager = policyManagers.get(id);
-    if (manager == null) {
-      manager = new VercelNetworkPolicyManager({ sandbox });
-      policyManagers.set(id, manager);
+    const existing = policyManagers.get(id);
+    if (existing != null && existing.sandbox === sandbox) {
+      return existing.manager;
     }
+    const manager = new VercelNetworkPolicyManager({ sandbox });
+    policyManagers.set(id, { sandbox, manager });
     return manager;
   };
 
@@ -160,6 +164,7 @@ export function createVercelSandbox(
     operation: (sandbox: Sandbox) => Promise<T>;
   }): Promise<T> => {
     const lookupParams = getLookupParams(callOptions);
+    const wasCached = sandboxCache.has(id);
     let sandbox = await getCachedOrFetchSandbox({
       id,
       abortSignal,
@@ -170,7 +175,12 @@ export function createVercelSandbox(
       withVercelSandboxAuthenticationError({
         settings: lookupParams,
         sandboxId: id,
-        operation: () => operation(target),
+        operation: () => {
+          if (mapVercelStatus(target.status) !== 'running') {
+            throw new Experimental_SandboxNotRunningError({ sandboxId: id });
+          }
+          return operation(target);
+        },
       });
 
     try {
@@ -187,6 +197,16 @@ export function createVercelSandbox(
 
       if (!isVercelSandboxNotRunningError(error)) {
         throw error;
+      }
+
+      if (!wasCached) {
+        if (Experimental_SandboxNotRunningError.isInstance(error)) {
+          throw error;
+        }
+        throw new Experimental_SandboxNotRunningError({
+          sandboxId: id,
+          cause: error,
+        });
       }
 
       // Re-fetch once in case another process resumed the sandbox with a new session.
@@ -306,6 +326,8 @@ export function createVercelSandbox(
             options.abortSignal ? { signal: options.abortSignal } : undefined,
           ),
       });
+      sandboxCache.delete(options.id);
+      policyManagers.delete(options.id);
     },
 
     async doResume(options: SandboxV4ResumeOptions): Promise<void> {
@@ -324,6 +346,7 @@ export function createVercelSandbox(
           }),
       });
       sandboxCache.set(options.id, sandbox);
+      policyManagers.delete(options.id);
     },
 
     async doDelete(options: SandboxV4DeleteOptions): Promise<void> {
@@ -478,11 +501,12 @@ export function createVercelSandbox(
         abortSignal: options.abortSignal,
         callOptions,
         operation: async sandbox => {
+          const session = sandbox.currentSession();
           const cwd =
             options.workingDirectory !== undefined
               ? resolveWorkingDirectory(sandbox, options.workingDirectory)
               : undefined;
-          const finished = await sandbox.runCommand({
+          const finished = await session.runCommand({
             cmd: 'bash',
             args: ['-c', options.command],
             ...(cwd !== undefined ? { cwd } : {}),
@@ -513,11 +537,12 @@ export function createVercelSandbox(
         abortSignal: options.abortSignal,
         callOptions,
         operation: async sandbox => {
+          const session = sandbox.currentSession();
           const cwd =
             options.workingDirectory !== undefined
               ? resolveWorkingDirectory(sandbox, options.workingDirectory)
               : undefined;
-          const live = await sandbox.runCommand({
+          const live = await session.runCommand({
             cmd: 'bash',
             args: ['-c', options.command],
             detached: true,
@@ -557,11 +582,12 @@ export function createVercelSandbox(
         abortSignal: options.abortSignal,
         callOptions,
         operation: async sandbox => {
+          const session = sandbox.currentSession();
           return await Promise.all(
             options.paths.map(async path => {
               options.abortSignal?.throwIfAborted();
               try {
-                const buffer = await sandbox.readFileToBuffer(
+                const buffer = await session.readFileToBuffer(
                   { path },
                   options.abortSignal
                     ? { signal: options.abortSignal }
@@ -609,6 +635,7 @@ export function createVercelSandbox(
         abortSignal: options.abortSignal,
         callOptions,
         operation: async sandbox => {
+          const session = sandbox.currentSession();
           const parentDirs = [
             ...new Set(
               materialized
@@ -617,7 +644,7 @@ export function createVercelSandbox(
             ),
           ];
           if (parentDirs.length > 0) {
-            await sandbox.runCommand({
+            await session.runCommand({
               cmd: 'mkdir',
               args: ['-p', '--', ...parentDirs],
               ...(options.abortSignal !== undefined
@@ -625,7 +652,7 @@ export function createVercelSandbox(
                 : {}),
             });
           }
-          await sandbox.writeFiles(
+          await session.writeFiles(
             materialized,
             options.abortSignal ? { signal: options.abortSignal } : undefined,
           );

@@ -34,12 +34,8 @@ vi.mock('@vercel/sandbox', () => ({
 }));
 
 function createMockNativeSandbox(overrides: Record<string, unknown> = {}) {
-  return {
-    name: 'sbx-1',
-    status: 'running',
-    routes: [{ port: 3000, url: 'https://sbx-1-3000.vercel.run' }],
-    currentSession: vi.fn(() => ({ cwd: '/vercel/sandbox' })),
-    domain: vi.fn((port: number) => `https://sbx-1-${port}.vercel.run`),
+  const session = {
+    cwd: '/vercel/sandbox',
     runCommand: vi.fn(async () => ({
       exitCode: 0,
       stdout: async () => 'hello\n',
@@ -47,11 +43,37 @@ function createMockNativeSandbox(overrides: Record<string, unknown> = {}) {
     })),
     readFileToBuffer: vi.fn(async () => Buffer.from('file-data')),
     writeFiles: vi.fn(async () => {}),
+    ...(overrides.session as Record<string, unknown> | undefined),
+  };
+
+  const { session: _ignoredSession, ...restOverrides } = overrides;
+
+  return {
+    name: 'sbx-1',
+    status: 'running',
+    networkPolicy: 'allow-all',
+    routes: [{ port: 3000, url: 'https://sbx-1-3000.vercel.run' }],
+    session,
+    currentSession: vi.fn(() => session),
+    domain: vi.fn((port: number) => `https://sbx-1-${port}.vercel.run`),
+    // Top-level Sandbox wrappers in @vercel/sandbox implicitly auto-resume;
+    // the provider must use currentSession() instead so these stay uncalled.
+    runCommand: vi.fn(async () => {
+      throw new Error('sandbox.runCommand must not be called (auto-resumes)');
+    }),
+    readFileToBuffer: vi.fn(async () => {
+      throw new Error(
+        'sandbox.readFileToBuffer must not be called (auto-resumes)',
+      );
+    }),
+    writeFiles: vi.fn(async () => {
+      throw new Error('sandbox.writeFiles must not be called (auto-resumes)');
+    }),
     stop: vi.fn(async () => {}),
     delete: vi.fn(async () => {}),
     update: vi.fn(async () => {}),
     snapshot: vi.fn(async () => ({ snapshotId: 'snap-1' })),
-    ...overrides,
+    ...restOverrides,
   };
 }
 
@@ -177,18 +199,22 @@ describe('createVercelSandbox', () => {
 
   it('retries once on stopped error if another process resumed the sandbox, otherwise throws SandboxNotRunningError', async () => {
     const staleSandbox = createMockNativeSandbox({
-      runCommand: vi.fn().mockRejectedValue({
-        message: 'Sandbox is stopped',
-        response: { status: 410 },
-      }),
+      session: {
+        runCommand: vi.fn().mockRejectedValue({
+          message: 'Sandbox is stopped',
+          response: { status: 410 },
+        }),
+      },
     });
     const resumedSandbox = createMockNativeSandbox({
       status: 'running',
-      runCommand: vi.fn(async () => ({
-        exitCode: 0,
-        stdout: async () => 'resumed-ok',
-        stderr: async () => '',
-      })),
+      session: {
+        runCommand: vi.fn(async () => ({
+          exitCode: 0,
+          stdout: async () => 'resumed-ok',
+          stderr: async () => '',
+        })),
+      },
     });
 
     createMock.mockResolvedValue(staleSandbox);
@@ -200,9 +226,11 @@ describe('createVercelSandbox', () => {
     const result = await provider.doRun!({ id, command: 'echo hi' });
     expect(result).toEqual({ exitCode: 0, stdout: 'resumed-ok', stderr: '' });
     expect(getMock).toHaveBeenCalledTimes(1);
+    expect(staleSandbox.runCommand).not.toHaveBeenCalled();
+    expect(resumedSandbox.runCommand).not.toHaveBeenCalled();
 
     // Now test when refreshed sandbox is still stopped
-    resumedSandbox.runCommand.mockRejectedValueOnce({
+    resumedSandbox.session.runCommand.mockRejectedValueOnce({
       message: 'Sandbox is stopped',
       response: { status: 410 },
     });
@@ -212,6 +240,60 @@ describe('createVercelSandbox', () => {
     await expect(provider.doRun!({ id, command: 'echo hi' })).rejects.toThrow(
       Experimental_SandboxNotRunningError,
     );
+  });
+
+  it('throws SandboxNotRunningError without auto-resuming when operating on a stopped sandbox', async () => {
+    const stoppedSandbox = createMockNativeSandbox({
+      status: 'stopped',
+      currentSession: vi.fn(() => {
+        throw new Error(
+          'No active session. Run a command or call resume first.',
+        );
+      }),
+    });
+    getMock.mockResolvedValue(stoppedSandbox);
+
+    const provider = createVercelSandbox();
+
+    await expect(
+      provider.doRun!({ id: 'sbx-stopped', command: 'echo hi' }),
+    ).rejects.toThrow(Experimental_SandboxNotRunningError);
+    expect(stoppedSandbox.runCommand).not.toHaveBeenCalled();
+    expect(getMock).toHaveBeenCalledTimes(1);
+    expect(getMock).toHaveBeenCalledWith(
+      expect.objectContaining({ name: 'sbx-stopped', resume: false }),
+    );
+  });
+
+  it('applies network policy updates to the new native sandbox handle after stop and resume', async () => {
+    const initialSandbox = createMockNativeSandbox({ name: 'sbx-1' });
+    const resumedSandbox = createMockNativeSandbox({ name: 'sbx-1' });
+
+    createMock.mockResolvedValue(initialSandbox);
+    getMock.mockResolvedValue(resumedSandbox);
+
+    const provider = createVercelSandbox();
+    const { id } = await provider.doCreate({});
+
+    await provider.doSetNetworkPolicy!({
+      id,
+      policy: { mode: 'deny-all' },
+    });
+    expect(initialSandbox.update).toHaveBeenCalledTimes(1);
+
+    await provider.doStop!({ id });
+    await provider.doResume!({ id });
+
+    await provider.doSetNetworkPolicy!({
+      id,
+      policy: { mode: 'deny-all' },
+    });
+
+    expect(initialSandbox.update).toHaveBeenCalledTimes(1);
+    expect(resumedSandbox.update).toHaveBeenCalledTimes(1);
+    expect(resumedSandbox.update).toHaveBeenCalledWith({
+      networkPolicy: 'deny-all',
+    });
   });
 
   it('resolves port endpoints and throws UnsupportedFunctionalityError for unexposed ports', async () => {
@@ -233,10 +315,12 @@ describe('createVercelSandbox', () => {
 
   it('reads and writes files', async () => {
     const native = createMockNativeSandbox({
-      readFileToBuffer: vi.fn(async ({ path }: { path: string }) => {
-        if (path === 'missing.txt') return null;
-        return Buffer.from(`content:${path}`);
-      }),
+      session: {
+        readFileToBuffer: vi.fn(async ({ path }: { path: string }) => {
+          if (path === 'missing.txt') return null;
+          return Buffer.from(`content:${path}`);
+        }),
+      },
     });
     createMock.mockResolvedValue(native);
 
@@ -257,18 +341,21 @@ describe('createVercelSandbox', () => {
         },
       ],
     });
-    expect(native.runCommand).toHaveBeenCalledWith(
+    expect(native.session.runCommand).toHaveBeenCalledWith(
       expect.objectContaining({
         cmd: 'mkdir',
         args: ['-p', '--', 'dir'],
       }),
     );
-    expect(native.writeFiles).toHaveBeenCalledTimes(1);
+    expect(native.session.writeFiles).toHaveBeenCalledTimes(1);
+    expect(native.runCommand).not.toHaveBeenCalled();
+    expect(native.writeFiles).not.toHaveBeenCalled();
 
     const files = await provider.doReadFiles({
       id,
       paths: ['dir/file.txt', 'missing.txt'],
     });
+    expect(native.readFileToBuffer).not.toHaveBeenCalled();
     expect(files[0].path).toBe('dir/file.txt');
     expect(await readStreamText(files[0].content!)).toBe(
       'content:dir/file.txt',
@@ -299,7 +386,7 @@ describe('createVercelSandbox', () => {
 
     expect(snapshotId).toBe('snap-1');
     expect(preparedIds).toEqual(['builder-1']);
-    expect(builder.runCommand).toHaveBeenCalledWith(
+    expect(builder.session.runCommand).toHaveBeenCalledWith(
       expect.objectContaining({ cmd: 'bash', args: ['-c', 'npm i'] }),
     );
     expect(builder.snapshot).toHaveBeenCalledTimes(1);

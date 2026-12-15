@@ -189,7 +189,7 @@ export function isVercelSandboxNotRunningError(error: unknown): boolean {
       }
       if (
         typeof candidate.message === 'string' &&
-        /sandbox.*(?:not running|stopped|stopping|aborted|failed)|session.*(?:stopped|ended|not running|no active session)/i.test(
+        /sandbox.*(?:not running|stopped|stopping|aborted|failed)|session.*(?:stopped|ended|not running)|no active session/i.test(
           candidate.message,
         )
       ) {
