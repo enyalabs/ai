@@ -48,11 +48,19 @@ type CurrentPolicyInspection = {
  * that structure through `sandbox.update()`.
  */
 export class VercelNetworkPolicyManager {
-  readonly #sandbox: Sandbox;
+  #sandbox: Sandbox;
   #state: ManagedPolicyState | undefined;
   #mutationQueue: Promise<void> = Promise.resolve();
 
   constructor({ sandbox }: { sandbox: Sandbox }) {
+    this.#sandbox = sandbox;
+  }
+
+  /**
+   * Rebind the manager to a refreshed `Sandbox` instance for the same running
+   * session without discarding previously composed request transformations.
+   */
+  setSandbox(sandbox: Sandbox): void {
     this.#sandbox = sandbox;
   }
 

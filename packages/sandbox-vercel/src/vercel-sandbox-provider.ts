@@ -97,10 +97,7 @@ export function createVercelSandbox(
   settings: VercelSandboxProviderSettings = {},
 ): VercelSandboxProvider {
   const sandboxCache = new Map<string, Sandbox>();
-  const policyManagers = new Map<
-    string,
-    { sandbox: Sandbox; manager: VercelNetworkPolicyManager }
-  >();
+  const policyManagers = new Map<string, VercelNetworkPolicyManager>();
 
   const getLookupParams = (callOptions?: VercelSandboxProviderOptions) =>
     getSandboxLookupParams({
@@ -143,12 +140,13 @@ export function createVercelSandbox(
   };
 
   const getPolicyManager = (id: string, sandbox: Sandbox) => {
-    const existing = policyManagers.get(id);
-    if (existing != null && existing.sandbox === sandbox) {
-      return existing.manager;
+    let manager = policyManagers.get(id);
+    if (manager == null) {
+      manager = new VercelNetworkPolicyManager({ sandbox });
+      policyManagers.set(id, manager);
+    } else {
+      manager.setSandbox(sandbox);
     }
-    const manager = new VercelNetworkPolicyManager({ sandbox });
-    policyManagers.set(id, { sandbox, manager });
     return manager;
   };
 

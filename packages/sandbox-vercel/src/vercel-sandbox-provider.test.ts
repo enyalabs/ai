@@ -296,6 +296,49 @@ describe('createVercelSandbox', () => {
     });
   });
 
+  it('preserves stored request transformations when sandbox info is refreshed', async () => {
+    const initialSandbox = createMockNativeSandbox({ name: 'sbx-1' });
+    const refreshedSandbox = createMockNativeSandbox({ name: 'sbx-1' });
+
+    createMock.mockResolvedValue(initialSandbox);
+    getMock.mockResolvedValue(refreshedSandbox);
+
+    const provider = createVercelSandbox();
+    const { id } = await provider.doCreate({});
+
+    await provider.doAddRequestTransformations!({
+      id,
+      transformations: [
+        {
+          match: { host: 'api.example.com' },
+          transform: { headers: { authorization: 'Bearer secret' } },
+        },
+      ],
+    });
+    expect(initialSandbox.update).toHaveBeenCalledTimes(1);
+
+    // Refresh sandbox info via doGet (replaces the cached Sandbox handle).
+    await provider.doGet({ id });
+
+    await provider.doSetNetworkPolicy!({
+      id,
+      policy: { mode: 'custom', allowedHosts: ['api.example.com'] },
+    });
+
+    expect(refreshedSandbox.update).toHaveBeenCalledTimes(1);
+    expect(refreshedSandbox.update).toHaveBeenCalledWith({
+      networkPolicy: {
+        allow: {
+          'api.example.com': [
+            {
+              transform: [{ headers: { authorization: 'Bearer secret' } }],
+            },
+          ],
+        },
+      },
+    });
+  });
+
   it('resolves port endpoints and throws UnsupportedFunctionalityError for unexposed ports', async () => {
     const native = createMockNativeSandbox();
     createMock.mockResolvedValue(native);
